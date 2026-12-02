@@ -1,7 +1,9 @@
 import asyncio
+import copy
 import hashlib
 import html
 import io
+import json
 import logging
 import os
 import secrets
@@ -10,18 +12,18 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import aiohttp
-import certifi
 from aiohttp import web
 from PIL import Image
-from pymongo import MongoClient
 from telegram import (
     BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaDocument,
     Update,
     WebAppInfo,
 )
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -42,7 +44,6 @@ logger = logging.getLogger("KenBS1Bot")
 # 1. ENVIRONMENT CONFIG
 # =========================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-MONGO_URI = os.getenv("MONGO_URI", "").strip()
 BASE_URL = (os.getenv("BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "kenbs1_secret_hook").strip()
@@ -75,54 +76,53 @@ ARCHIVE_CHANNEL_ID = parse_int_env("ARCHIVE_CHANNEL_ID")
 
 MM_TZ = timezone(timedelta(hours=6, minutes=30))
 BASE_DIR = Path(__file__).resolve().parent
+LOCAL_DB_FILE = BASE_DIR / "kenbs1_db.json"
 
 # =========================
-# 2. MONGODB SETUP
+# 2. TELEGRAM CHANNEL JSON DATABASE
 # =========================
-if not MONGO_URI:
-    raise RuntimeError("MONGO_URI environment variable is required.")
-
-mongo_client = MongoClient(MONGO_URI, tlsCAFile=certifi.where())
-db = mongo_client[os.getenv("MONGO_DB_NAME", "kenbs1_vip_bot")]
-settings_col = db["settings"]
-orders_col = db["orders"]
-posters_col = db["posters"]
-
-DEFAULT_SETTINGS = {
-    "_id": "main",
-    "prices": {
-        "1movie": 1000,
-        "special": 2000,
-        "10movies": 5000,
-        "20movies": 6000,
-        "30movies": 8000,
-        "up10to20": 2000,
-        "up10to30": 4000,
+DEFAULT_DB = {
+    "settings": {
+        "prices": {
+            "1movie": 1000,
+            "special": 2000,
+            "10movies": 5000,
+            "20movies": 6000,
+            "30movies": 8000,
+            "up10to20": 2000,
+            "up10to30": 4000,
+        },
+        "links": {
+            "1movie": "",
+            "10movies": "",
+            "20movies": "",
+            "30movies": "",
+            "contact": "https://t.me/KenBS1_bot",
+        },
+        "payments": [
+            {
+                "id": "pay_default_1",
+                "method": "KPay",
+                "number": "09764199664",
+                "name": "Min Zayar Oo",
+            }
+        ],
+        "toggles": {
+            "bot_open": True,
+            "1movie": True,
+            "10movies": True,
+            "20movies": True,
+            "30movies": True,
+        },
+        "admins": [],
     },
-    "links": {
-        "1movie": "",
-        "10movies": "",
-        "20movies": "",
-        "30movies": "",
-        "contact": "https://t.me/KenBS1_bot",
-    },
-    "payments": [
-        {
-            "id": "pay_default_1",
-            "method": "KPay",
-            "number": "09764199664",
-            "name": "Min Zayar Oo",
-        }
-    ],
-    "toggles": {
-        "bot_open": True,
-        "1movie": True,
-        "10movies": True,
-        "20movies": True,
-        "30movies": True,
-    },
-    "admins": [],  # Bot ထဲကနေ ထပ်ထည့်ထားသော Admin ID များ
+    "orders": [],
+    "posters": [],
 }
+
+db_data = copy.deepcopy(DEFAULT_DB)
+db_pinned_msg_id = None
+db_sync_lock = asyncio.Lock()
 
 PACKAGE_META = {
     "1movie": {"label": "1 Movie", "link_key": "1movie", "toggle_key": "1movie"},
@@ -152,34 +152,148 @@ LINK_LABELS = {
     "contact": "ဆက်သွယ်ရန် Bot Link",
 }
 
-# Admin interactive input states: {admin_id: {"action": ..., ...}}
 admin_states = {}
 
 
+def ensure_db_schema(data: dict) -> dict:
+    if not isinstance(data, dict):
+        return copy.deepcopy(DEFAULT_DB)
+    st = data.setdefault("settings", {})
+    for group in ("prices", "links", "toggles"):
+        g = st.setdefault(group, {})
+        for k, v in DEFAULT_DB["settings"][group].items():
+            g.setdefault(k, v)
+    if "payments" not in st or not isinstance(st["payments"], list):
+        st["payments"] = copy.deepcopy(DEFAULT_DB["settings"]["payments"])
+    if "admins" not in st or not isinstance(st["admins"], list):
+        st["admins"] = []
+    if "orders" not in data or not isinstance(data["orders"], list):
+        data["orders"] = []
+    if "posters" not in data or not isinstance(data["posters"], list):
+        data["posters"] = []
+    return data
+
+
+def write_local_db():
+    try:
+        LOCAL_DB_FILE.write_text(
+            json.dumps(db_data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.warning("Local DB write failed: %s", e)
+
+
+async def load_db_from_telegram(bot):
+    global db_data, db_pinned_msg_id
+
+    if LOCAL_DB_FILE.exists():
+        try:
+            loaded = json.loads(LOCAL_DB_FILE.read_text(encoding="utf-8"))
+            db_data = ensure_db_schema(loaded)
+        except Exception as e:
+            logger.warning("Local DB read failed: %s", e)
+
+    if not ARCHIVE_CHANNEL_ID:
+        logger.warning("ARCHIVE_CHANNEL_ID not set; using local DB file only.")
+        write_local_db()
+        return
+
+    try:
+        chat = await bot.get_chat(ARCHIVE_CHANNEL_ID)
+        pinned = chat.pinned_message
+        if pinned and pinned.document:
+            tg_file = await bot.get_file(pinned.document.file_id)
+            raw_bytes = await tg_file.download_as_bytearray()
+            loaded = json.loads(raw_bytes.decode("utf-8"))
+            db_data = ensure_db_schema(loaded)
+            db_pinned_msg_id = pinned.message_id
+            write_local_db()
+            logger.info(
+                "Loaded DB from Archive Channel pinned msg %s (orders=%d, posters=%d)",
+                db_pinned_msg_id,
+                len(db_data["orders"]),
+                len(db_data["posters"]),
+            )
+            return
+    except Exception as e:
+        logger.warning("Could not load pinned DB from Archive Channel: %s", e)
+
+    # No pinned DB file yet -> upload and pin initial DB file
+    await save_db(bot)
+
+
+async def save_db(bot):
+    global db_pinned_msg_id
+    write_local_db()
+
+    if not ARCHIVE_CHANNEL_ID:
+        return
+
+    async with db_sync_lock:
+        payload = json.dumps(db_data, ensure_ascii=False, indent=2).encode("utf-8")
+        caption = (
+            f"🗄️ <b>KenBS1 Bot Database</b>\n"
+            f"⚠️ <i>ဤဖိုင်ကို မဖျက်ပါနှင့် / Unpin မလုပ်ပါနှင့်</i>\n"
+            f"🧾 Orders: {len(db_data['orders'])} | 🎬 Posters: {len(db_data['posters'])}\n"
+            f"🕒 Updated: {now_mm_str()}"
+        )
+
+        if db_pinned_msg_id:
+            try:
+                bio = io.BytesIO(payload)
+                bio.name = "kenbs1_db.json"
+                await bot.edit_message_media(
+                    chat_id=ARCHIVE_CHANNEL_ID,
+                    message_id=db_pinned_msg_id,
+                    media=InputMediaDocument(
+                        media=bio,
+                        filename="kenbs1_db.json",
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                    ),
+                )
+                return
+            except BadRequest as e:
+                if "message is not modified" in str(e).lower():
+                    return
+                logger.warning("Edit pinned DB failed, re-uploading: %s", e)
+                db_pinned_msg_id = None
+            except TelegramError as e:
+                logger.warning("Telegram error updating DB: %s", e)
+                db_pinned_msg_id = None
+
+        try:
+            bio = io.BytesIO(payload)
+            bio.name = "kenbs1_db.json"
+            sent = await bot.send_document(
+                chat_id=ARCHIVE_CHANNEL_ID,
+                document=bio,
+                filename="kenbs1_db.json",
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                disable_notification=True,
+            )
+            db_pinned_msg_id = sent.message_id
+            await bot.pin_chat_message(
+                chat_id=ARCHIVE_CHANNEL_ID,
+                message_id=db_pinned_msg_id,
+                disable_notification=True,
+            )
+            logger.info("Uploaded & pinned new DB msg %s", db_pinned_msg_id)
+        except Exception as e:
+            logger.error("Failed to upload/pin DB to Archive Channel: %s", e)
+
+
 def get_settings() -> dict:
-    doc = settings_col.find_one({"_id": "main"})
-    if not doc:
-        settings_col.insert_one(DEFAULT_SETTINGS.copy())
-        return DEFAULT_SETTINGS.copy()
-    changed = False
-    for k in ("prices", "links", "toggles"):
-        if k not in doc:
-            doc[k] = DEFAULT_SETTINGS[k].copy()
-            changed = True
-        else:
-            for sub_k, sub_v in DEFAULT_SETTINGS[k].items():
-                if sub_k not in doc[k]:
-                    doc[k][sub_k] = sub_v
-                    changed = True
-    if "payments" not in doc:
-        doc["payments"] = DEFAULT_SETTINGS["payments"].copy()
-        changed = True
-    if "admins" not in doc:
-        doc["admins"] = []
-        changed = True
-    if changed:
-        settings_col.replace_one({"_id": "main"}, doc, upsert=True)
-    return doc
+    return db_data["settings"]
+
+
+def find_order(order_id: str):
+    for o in reversed(db_data["orders"]):
+        if o.get("order_id") == order_id:
+            return o
+    return None
 
 
 def get_all_admin_ids() -> set:
@@ -227,12 +341,6 @@ def styled_btn(
     web_app: WebAppInfo = None,
     style: str = None,
 ) -> InlineKeyboardButton:
-    """
-    style:
-      - 'primary' = အပြာရောင်
-      - 'success' = အစိမ်းရောင်
-      - 'danger'  = အနီရောင်
-    """
     kwargs = {}
     if callback_data is not None:
         kwargs["callback_data"] = callback_data
@@ -275,22 +383,17 @@ def hamming_distance_hex(h1: str, h2: str) -> int:
 
 
 def find_duplicate_slip(sha: str, dhash: str):
-    exact = orders_col.find_one({"sha256": sha})
-    if exact:
-        return exact, "ပုံအတိအကျ တူညီနေပါသည် (Exact Match)"
+    orders = db_data["orders"]
+    for doc in reversed(orders):
+        if doc.get("sha256") == sha:
+            return doc, "ပုံအတိအကျ တူညီနေပါသည် (Exact Match)"
     if dhash:
-        recent = (
-            orders_col.find(
-                {"dhash": {"$ne": ""}},
-                {"order_id": 1, "user_id": 1, "user_name": 1, "created_at_str": 1, "dhash": 1},
-            )
-            .sort("_id", -1)
-            .limit(500)
-        )
-        for doc in recent:
-            dist = hamming_distance_hex(dhash, doc.get("dhash", ""))
-            if dist <= 5:
-                return doc, f"ပုံဆင်တူ/Screenshot ပြန်ရိုက်ထားပုံ တွေ့ရှိရသည် (Similarity: {64 - dist}/64)"
+        for doc in reversed(orders[-500:]):
+            other_dhash = doc.get("dhash", "")
+            if other_dhash:
+                dist = hamming_distance_hex(dhash, other_dhash)
+                if dist <= 5:
+                    return doc, f"ပုံဆင်တူ/Screenshot ပြန်ရိုက်ထားပုံ တွေ့ရှိရသည် (Similarity: {64 - dist}/64)"
     return None, ""
 
 
@@ -652,17 +755,7 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
     # --- 4. Payment Accounts ---
     if data == "adm:menu_pays":
         await query.answer()
-        pay_block = build_payments_text(st)
-        kb = InlineKeyboardMarkup([
-            [styled_btn("➕ ငွေလွှဲအကောင့် အသစ်ထည့်ရန်", callback_data="adm:add_pay", style="success")],
-            [styled_btn("🗑️ ရှိပြီးသားအကောင့် ဖျက်ရန်", callback_data="adm:del_pay_list", style="danger")],
-            [styled_btn("🔙 Admin Menu", callback_data="adm:main", style="primary")],
-        ])
-        await query.edit_message_text(
-            f"💳 <b>လက်ရှိ ငွေလွှဲအကောင့်များ</b>\n\n<blockquote>{pay_block}</blockquote>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
+        await render_pays_menu(query, st)
         return
 
     if data == "adm:add_pay":
@@ -700,23 +793,13 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data.startswith("adm:del_pay:"):
         pid = data.split(":", 2)[2]
-        settings_col.update_one({"_id": "main"}, {"$pull": {"payments": {"id": pid}}})
+        st["payments"] = [p for p in st.get("payments", []) if p.get("id") != pid]
+        await save_db(context.bot)
         await query.answer("✅ ငွေလွှဲအကောင့် ဖျက်ပြီးပါပြီ။", show_alert=True)
-        st = get_settings()
-        pay_block = build_payments_text(st)
-        kb = InlineKeyboardMarkup([
-            [styled_btn("➕ ငွေလွှဲအကောင့် အသစ်ထည့်ရန်", callback_data="adm:add_pay", style="success")],
-            [styled_btn("🗑️ ရှိပြီးသားအကောင့် ဖျက်ရန်", callback_data="adm:del_pay_list", style="danger")],
-            [styled_btn("🔙 Admin Menu", callback_data="adm:main", style="primary")],
-        ])
-        await query.edit_message_text(
-            f"💳 <b>လက်ရှိ ငွေလွှဲအကောင့်များ</b>\n\n<blockquote>{pay_block}</blockquote>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
+        await render_pays_menu(query, st)
         return
 
-    # --- 5. Toggles (Bot & Packages) ---
+    # --- 5. Toggles ---
     if data == "adm:menu_toggles":
         await query.answer()
         await render_toggles_menu(query, st)
@@ -724,9 +807,8 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data.startswith("adm:toggle:"):
         tkey = data.split(":")[2]
-        cur_val = st["toggles"].get(tkey, True)
-        settings_col.update_one({"_id": "main"}, {"$set": {f"toggles.{tkey}": not cur_val}})
-        st = get_settings()
+        st["toggles"][tkey] = not st["toggles"].get(tkey, True)
+        await save_db(context.bot)
         await query.answer("✅ အခြေအနေ ပြောင်းလဲပြီးပါပြီ။")
         await render_toggles_menu(query, st)
         return
@@ -739,7 +821,8 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data.startswith("adm:del_poster:"):
         msg_id = int(data.split(":")[2])
-        posters_col.delete_one({"message_id": msg_id})
+        db_data["posters"] = [p for p in db_data["posters"] if p.get("message_id") != msg_id]
+        await save_db(context.bot)
         if POSTER_CHANNEL_ID:
             try:
                 await context.bot.delete_message(chat_id=POSTER_CHANNEL_ID, message_id=msg_id)
@@ -772,8 +855,8 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         if target_id in ENV_ADMIN_IDS:
             await query.answer("⚠️ Env မှ သတ်မှတ်ထားသော Main Admin ကို ဖျက်၍မရပါ။", show_alert=True)
             return
-        settings_col.update_one({"_id": "main"}, {"$pull": {"admins": target_id}})
-        st = get_settings()
+        st["admins"] = [aid for aid in st.get("admins", []) if aid != target_id]
+        await save_db(context.bot)
         await query.answer("✅ Admin ID ဖျက်ပြီးပါပြီ။", show_alert=True)
         await render_admins_menu(query, st)
         return
@@ -784,14 +867,14 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         p = st["prices"]
         t = st["toggles"]
         l = st["links"]
-        poster_count = posters_col.count_documents({})
-        order_count = orders_col.count_documents({})
+        db_mode = "🟢 Archive Channel Pin" if (ARCHIVE_CHANNEL_ID and db_pinned_msg_id) else "⚠️ Local File"
         text = (
             "📊 <b>လက်ရှိ Bot Setting အခြေအနေ</b>\n\n"
             f"🤖 <b>Bot Status:</b> {'🟢 ဖွင့်ထားသည်' if t['bot_open'] else '🔴 ပိတ်ထားသည်'}\n"
+            f"🗄️ <b>Database:</b> {db_mode}\n"
             f"⚡ <b>Keep-Awake:</b> 🟢 ဖွင့်ထားသည် ({KEEP_AWAKE_INTERVAL // 60} မိနစ်တစ်ခါ)\n"
-            f"🎬 <b>Poster အရေအတွက်:</b> {poster_count} ခု\n"
-            f"🧾 <b>စုစုပေါင်း Order:</b> {order_count} ခု\n\n"
+            f"🎬 <b>Poster အရေအတွက်:</b> {len(db_data['posters'])} ခု\n"
+            f"🧾 <b>စုစုပေါင်း Order:</b> {len(db_data['orders'])} ခု\n\n"
             f"💰 <b>ဈေးနှုန်းများ:</b>\n"
             f"• 1 Movie: {fmt_ks(p['1movie'])} (Special: {fmt_ks(p['special'])}) [{'🟢' if t['1movie'] else '🔴'}]\n"
             f"• 10 Movies: {fmt_ks(p['10movies'])} [{'🟢' if t['10movies'] else '🔴'}]\n"
@@ -807,6 +890,20 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         )
         kb = InlineKeyboardMarkup([[styled_btn("🔙 Admin Menu", callback_data="adm:main", style="primary")]])
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+
+
+async def render_pays_menu(query, st: dict):
+    pay_block = build_payments_text(st)
+    kb = InlineKeyboardMarkup([
+        [styled_btn("➕ ငွေလွှဲအကောင့် အသစ်ထည့်ရန်", callback_data="adm:add_pay", style="success")],
+        [styled_btn("🗑️ ရှိပြီးသားအကောင့် ဖျက်ရန်", callback_data="adm:del_pay_list", style="danger")],
+        [styled_btn("🔙 Admin Menu", callback_data="adm:main", style="primary")],
+    ])
+    await query.edit_message_text(
+        f"💳 <b>လက်ရှိ ငွေလွှဲအကောင့်များ</b>\n\n<blockquote>{pay_block}</blockquote>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
 
 
 async def render_toggles_menu(query, st: dict):
@@ -833,7 +930,7 @@ async def render_toggles_menu(query, st: dict):
 
 
 async def render_posters_admin_menu(query):
-    posters = list(posters_col.find().sort("message_id", -1).limit(15))
+    posters = sorted(db_data["posters"], key=lambda x: x.get("message_id", 0), reverse=True)[:15]
     rows = []
     for p in posters:
         title = (p.get("caption") or f"Poster #{p['message_id']}").splitlines()[0][:28]
@@ -879,7 +976,7 @@ async def handle_order_callback(update: Update, context: ContextTypes.DEFAULT_TY
     parts = query.data.split(":")
     action = parts[1]
     order_id = parts[2]
-    order = orders_col.find_one({"order_id": order_id})
+    order = find_order(order_id)
     if not order:
         await query.answer("❌ Order မှတ်တမ်း မတွေ့ပါ။", show_alert=True)
         return
@@ -895,10 +992,10 @@ async def handle_order_callback(update: Update, context: ContextTypes.DEFAULT_TY
         meta = PACKAGE_META.get(pkg_key, PACKAGE_META["1movie"])
         vip_link = st["links"].get(meta["link_key"], "").strip()
 
-        orders_col.update_one(
-            {"order_id": order_id},
-            {"$set": {"status": "accepted", "handled_by": user.id, "handled_at": now_mm_str()}},
-        )
+        order["status"] = "accepted"
+        order["handled_by"] = user.id
+        order["handled_at"] = now_mm_str()
+        await save_db(context.bot)
 
         cust_msg = (
             f"🎉 <b>ငွေလွှဲအတည်ပြုပြီးပါပြီ!</b>\n\n"
@@ -1012,10 +1109,12 @@ async def handle_order_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def finalize_reject(bot, order: dict, reason: str, admin_user, query=None):
     order_id = order["order_id"]
-    orders_col.update_one(
-        {"order_id": order_id},
-        {"$set": {"status": "rejected", "reject_reason": reason, "handled_by": admin_user.id, "handled_at": now_mm_str()}},
-    )
+    order["status"] = "rejected"
+    order["reject_reason"] = reason
+    order["handled_by"] = admin_user.id
+    order["handled_at"] = now_mm_str()
+    await save_db(bot)
+
     try:
         await bot.send_message(
             chat_id=order["user_id"],
@@ -1083,6 +1182,7 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     action = state["action"]
+    st = get_settings()
 
     if action == "reply_customer":
         cust_id = state["customer_id"]
@@ -1120,8 +1220,9 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await update.message.reply_text("⚠️ ဂဏန်းသီးသန့်သာ ရိုက်ထည့်ပေးပါ (ဥပမာ – 5000)။")
             return
         key = state["key"]
-        settings_col.update_one({"_id": "main"}, {"$set": {f"prices.{key}": int(digits)}})
+        st["prices"][key] = int(digits)
         admin_states.pop(user.id, None)
+        await save_db(context.bot)
         await update.message.reply_text(
             f"✅ <b>{PRICE_LABELS[key]}</b> ဈေးနှုန်းကို <b>{fmt_ks(int(digits))}</b> သို့ ပြောင်းလဲပြီးပါပြီ။",
             parse_mode=ParseMode.HTML,
@@ -1131,8 +1232,9 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if action == "set_link":
         key = state["key"]
-        settings_col.update_one({"_id": "main"}, {"$set": {f"links.{key}": text}})
+        st["links"][key] = text
         admin_states.pop(user.id, None)
+        await save_db(context.bot)
         await update.message.reply_text(
             f"✅ <b>{LINK_LABELS[key]}</b> ကို အသစ်ပြောင်းလဲပြီးပါပြီ။",
             parse_mode=ParseMode.HTML,
@@ -1151,8 +1253,9 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "number": parts[1],
             "name": parts[2],
         }
-        settings_col.update_one({"_id": "main"}, {"$push": {"payments": new_pay}})
+        st["payments"].append(new_pay)
         admin_states.pop(user.id, None)
+        await save_db(context.bot)
         await update.message.reply_text(
             f"✅ ငွေလွှဲအကောင့် အသစ်ထည့်ပြီးပါပြီ:\n📱 <b>{html.escape(parts[0])}</b> – <code>{html.escape(parts[1])}</code> ({html.escape(parts[2])})",
             parse_mode=ParseMode.HTML,
@@ -1165,8 +1268,10 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await update.message.reply_text("⚠️ Telegram User ID ဂဏန်းသီးသန့် ရိုက်ထည့်ပါ။")
             return
         new_aid = int(text)
-        settings_col.update_one({"_id": "main"}, {"$addToSet": {"admins": new_aid}})
+        if new_aid not in st["admins"]:
+            st["admins"].append(new_aid)
         admin_states.pop(user.id, None)
+        await save_db(context.bot)
         await update.message.reply_text(
             f"✅ Admin ID <code>{new_aid}</code> ကို ထည့်သွင်းပြီးပါပြီ။",
             parse_mode=ParseMode.HTML,
@@ -1175,7 +1280,7 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     if action == "reject_custom":
-        order = orders_col.find_one({"order_id": state["order_id"]})
+        order = find_order(state["order_id"])
         admin_states.pop(user.id, None)
         if order:
             await finalize_reject(context.bot, order, text, user)
@@ -1192,7 +1297,8 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     caption = (msg.caption or "").strip()
     if update.edited_channel_post and caption.lower() == "delete":
-        posters_col.delete_one({"message_id": msg.message_id})
+        db_data["posters"] = [p for p in db_data["posters"] if p.get("message_id") != msg.message_id]
+        await save_db(context.bot)
         try:
             await context.bot.delete_message(chat_id=POSTER_CHANNEL_ID, message_id=msg.message_id)
         except Exception:
@@ -1201,18 +1307,21 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if msg.photo:
         file_id = msg.photo[-1].file_id
-        posters_col.update_one(
-            {"message_id": msg.message_id},
-            {
-                "$set": {
-                    "message_id": msg.message_id,
-                    "file_id": file_id,
-                    "caption": caption or "VIP Movie",
-                    "updated_at": now_mm_str(),
-                }
-            },
-            upsert=True,
-        )
+        entry = {
+            "message_id": msg.message_id,
+            "file_id": file_id,
+            "caption": caption or "VIP Movie",
+            "updated_at": now_mm_str(),
+        }
+        updated = False
+        for idx, existing in enumerate(db_data["posters"]):
+            if existing.get("message_id") == msg.message_id:
+                db_data["posters"][idx] = entry
+                updated = True
+                break
+        if not updated:
+            db_data["posters"].append(entry)
+        await save_db(context.bot)
         logger.info("Synced poster message_id=%s", msg.message_id)
 
 
@@ -1226,7 +1335,12 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = req.from_user
     chat = req.chat
 
-    paid = orders_col.find_one({"user_id": user.id, "status": "accepted"}, sort=[("_id", -1)])
+    paid = None
+    for o in reversed(db_data["orders"]):
+        if o.get("user_id") == user.id and o.get("status") == "accepted":
+            paid = o
+            break
+
     if paid:
         vip_info = f"✅ <b>VIP ငွေလွှဲအတည်ပြုပြီး:</b> {html.escape(paid['package_label'])} (Order #{paid['order_id']})"
     else:
@@ -1297,7 +1411,7 @@ def create_web_app(ptb_app: Application) -> web.Application:
         return web.FileResponse(BASE_DIR / "miniapp_upload.html")
 
     async def api_posters(request):
-        docs = list(posters_col.find().sort("message_id", -1).limit(100))
+        docs = sorted(db_data["posters"], key=lambda x: x.get("message_id", 0), reverse=True)[:100]
         items = [
             {
                 "id": d["message_id"],
@@ -1410,7 +1524,7 @@ def create_web_app(ptb_app: Application) -> web.Application:
             f"</blockquote>"
         )
 
-        # 1. Save to Archive Channel first
+        # 1. Save Slip Photo to Archive Channel
         file_id = None
         archive_msg_id = None
         if ARCHIVE_CHANNEL_ID:
@@ -1434,8 +1548,8 @@ def create_web_app(ptb_app: Application) -> web.Application:
             except Exception as e:
                 logger.error("Archive channel send failed: %s", e)
 
-        # 2. Save Order to MongoDB
-        orders_col.insert_one({
+        # 2. Save Order to Telegram DB
+        order_record = {
             "order_id": order_id,
             "user_id": user_id,
             "user_name": user_name,
@@ -1451,7 +1565,8 @@ def create_web_app(ptb_app: Application) -> web.Application:
             "file_id": file_id,
             "archive_msg_id": archive_msg_id,
             "created_at_str": created_str,
-        })
+        }
+        db_data["orders"].append(order_record)
 
         # 3. Send to all Admins
         admin_kb = InlineKeyboardMarkup([
@@ -1474,9 +1589,11 @@ def create_web_app(ptb_app: Application) -> web.Application:
                 )
                 if not file_id:
                     file_id = sent.photo[-1].file_id
-                    orders_col.update_one({"order_id": order_id}, {"$set": {"file_id": file_id}})
+                    order_record["file_id"] = file_id
             except Exception as e:
                 logger.error("Failed sending order to admin %s: %s", aid, e)
+
+        await save_db(ptb_app.bot)
 
         # 4. Confirm to Customer
         try:
@@ -1506,13 +1623,11 @@ def create_web_app(ptb_app: Application) -> web.Application:
         await ptb_app.update_queue.put(update)
         return web.Response(text="OK")
 
-    # Health endpoints (GET + HEAD for Keep-Awake & external pingers)
     app.router.add_get("/", health)
     app.router.add_head("/", health)
     app.router.add_get("/health", health)
     app.router.add_head("/health", health)
 
-    # Mini App & API routes
     app.router.add_get("/miniapp/posters", serve_posters_html)
     app.router.add_get("/miniapp/upload", serve_upload_html)
     app.router.add_get("/api/posters", api_posters)
@@ -1530,29 +1645,20 @@ async def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable is required.")
 
-    get_settings()  # Initialize default MongoDB settings
-
     ptb_app = Application.builder().token(BOT_TOKEN).build()
 
-    # Commands
     ptb_app.add_handler(CommandHandler("start", cmd_start))
     ptb_app.add_handler(CommandHandler("myid", cmd_myid))
     ptb_app.add_handler(CommandHandler("admin", cmd_admin))
     ptb_app.add_handler(CommandHandler("cancel", cmd_cancel))
 
-    # Callbacks
     ptb_app.add_handler(CallbackQueryHandler(handle_customer_callback, pattern=r"^pkg:"))
     ptb_app.add_handler(CallbackQueryHandler(handle_admin_callback, pattern=r"^adm:"))
     ptb_app.add_handler(CallbackQueryHandler(handle_order_callback, pattern=r"^ord:"))
     ptb_app.add_handler(CallbackQueryHandler(handle_join_request_callback, pattern=r"^jr:"))
 
-    # Channel Posts (Poster Auto-Sync)
     ptb_app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POSTS, handle_channel_post))
-
-    # Join Requests
     ptb_app.add_handler(ChatJoinRequestHandler(handle_join_request))
-
-    # Admin Text / Photo input when inside Admin Panel or Replying
     ptb_app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.PHOTO) & filters.ChatType.PRIVATE & ~filters.COMMAND,
@@ -1561,6 +1667,10 @@ async def main():
     )
 
     await ptb_app.initialize()
+
+    # Load DB from Archive Channel Pinned Message
+    await load_db_from_telegram(ptb_app.bot)
+
     await ptb_app.bot.set_my_commands([
         BotCommand("start", "ဈေးနှုန်းစာရင်းနှင့် မီနူးကြည့်ရန်"),
         BotCommand("myid", "မိမိ Telegram ID ကြည့်ရန်"),
@@ -1568,7 +1678,6 @@ async def main():
     ])
     await ptb_app.start()
 
-    # Start Web Server (Mini Apps + Health Check + Webhook)
     web_app = create_web_app(ptb_app)
     runner = web.AppRunner(web_app)
     await runner.setup()
@@ -1584,7 +1693,6 @@ async def main():
             drop_pending_updates=True,
         )
         logger.info("Webhook set to %s", webhook_url)
-        # Start Auto Keep-Awake background task
         asyncio.create_task(keep_awake_loop(BASE_URL, KEEP_AWAKE_INTERVAL))
     else:
         await ptb_app.bot.delete_webhook(drop_pending_updates=True)
