@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
+import aiohttp
 import certifi
 from aiohttp import web
 from PIL import Image
@@ -45,6 +46,7 @@ MONGO_URI = os.getenv("MONGO_URI", "").strip()
 BASE_URL = (os.getenv("BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "kenbs1_secret_hook").strip()
+KEEP_AWAKE_INTERVAL = int(os.getenv("KEEP_AWAKE_INTERVAL", "540"))  # 9 minutes
 
 
 def parse_int_env(name: str):
@@ -159,7 +161,6 @@ def get_settings() -> dict:
     if not doc:
         settings_col.insert_one(DEFAULT_SETTINGS.copy())
         return DEFAULT_SETTINGS.copy()
-    # Ensure nested keys exist
     changed = False
     for k in ("prices", "links", "toggles"):
         if k not in doc:
@@ -200,7 +201,24 @@ def now_mm_str() -> str:
 
 
 # =========================
-# 3. COLORED BUTTON HELPER
+# 3. AUTO KEEP-AWAKE LOOP
+# =========================
+async def keep_awake_loop(base_url: str, interval_seconds: int = 540):
+    ping_url = f"{base_url}/health"
+    logger.info("Auto Keep-Awake enabled: pinging %s every %s seconds", ping_url, interval_seconds)
+    timeout = aiohttp.ClientTimeout(total=15)
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(ping_url) as resp:
+                    logger.info("Keep-awake ping %s -> HTTP %s", ping_url, resp.status)
+        except Exception as e:
+            logger.warning("Keep-awake ping failed: %s", e)
+
+
+# =========================
+# 4. COLORED BUTTON HELPER
 # =========================
 def styled_btn(
     text: str,
@@ -228,7 +246,7 @@ def styled_btn(
 
 
 # =========================
-# 4. DUPLICATE SLIP HASHING
+# 5. DUPLICATE SLIP HASHING
 # =========================
 def compute_image_hashes(image_bytes: bytes):
     sha = hashlib.sha256(image_bytes).hexdigest()
@@ -261,7 +279,14 @@ def find_duplicate_slip(sha: str, dhash: str):
     if exact:
         return exact, "ပုံအတိအကျ တူညီနေပါသည် (Exact Match)"
     if dhash:
-        recent = orders_col.find({"dhash": {"$ne": ""}}, {"order_id": 1, "user_id": 1, "user_name": 1, "created_at_str": 1, "dhash": 1}).sort("_id", -1).limit(500)
+        recent = (
+            orders_col.find(
+                {"dhash": {"$ne": ""}},
+                {"order_id": 1, "user_id": 1, "user_name": 1, "created_at_str": 1, "dhash": 1},
+            )
+            .sort("_id", -1)
+            .limit(500)
+        )
         for doc in recent:
             dist = hamming_distance_hex(dhash, doc.get("dhash", ""))
             if dist <= 5:
@@ -270,7 +295,7 @@ def find_duplicate_slip(sha: str, dhash: str):
 
 
 # =========================
-# 5. CUSTOMER UI BUILDERS
+# 6. CUSTOMER UI BUILDERS
 # =========================
 def build_payments_text(st: dict) -> str:
     pays = st.get("payments", [])
@@ -387,7 +412,7 @@ MAINTENANCE_TEXT = (
 
 
 # =========================
-# 6. CUSTOMER HANDLERS
+# 7. CUSTOMER HANDLERS
 # =========================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -496,7 +521,7 @@ async def handle_customer_callback(update: Update, context: ContextTypes.DEFAULT
 
 
 # =========================
-# 7. ADMIN PANEL UI & LOGIC
+# 8. ADMIN PANEL UI & LOGIC
 # =========================
 def build_admin_main_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
@@ -764,6 +789,7 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         text = (
             "📊 <b>လက်ရှိ Bot Setting အခြေအနေ</b>\n\n"
             f"🤖 <b>Bot Status:</b> {'🟢 ဖွင့်ထားသည်' if t['bot_open'] else '🔴 ပိတ်ထားသည်'}\n"
+            f"⚡ <b>Keep-Awake:</b> 🟢 ဖွင့်ထားသည် ({KEEP_AWAKE_INTERVAL // 60} မိနစ်တစ်ခါ)\n"
             f"🎬 <b>Poster အရေအတွက်:</b> {poster_count} ခု\n"
             f"🧾 <b>စုစုပေါင်း Order:</b> {order_count} ခု\n\n"
             f"💰 <b>ဈေးနှုန်းများ:</b>\n"
@@ -841,7 +867,7 @@ async def render_admins_menu(query, st: dict):
 
 
 # =========================
-# 8. ORDER ACCEPT / REJECT / REPLY
+# 9. ORDER ACCEPT / REJECT / REPLY
 # =========================
 async def handle_order_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -874,7 +900,6 @@ async def handle_order_callback(update: Update, context: ContextTypes.DEFAULT_TY
             {"$set": {"status": "accepted", "handled_by": user.id, "handled_at": now_mm_str()}},
         )
 
-        # Send VIP Link to Customer
         cust_msg = (
             f"🎉 <b>ငွေလွှဲအတည်ပြုပြီးပါပြီ!</b>\n\n"
             f"<blockquote>"
@@ -900,7 +925,6 @@ async def handle_order_callback(update: Update, context: ContextTypes.DEFAULT_TY
         except Exception as e:
             logger.error("Failed to notify customer %s: %s", order["user_id"], e)
 
-        # Update Archive Channel Caption
         await update_archive_caption(context.bot, order, "✅ ACCEPTED", user.full_name)
 
         await query.answer("✅ အတည်ပြုပြီး Customer ထံ Link ပို့လိုက်ပါပြီ!", show_alert=True)
@@ -1048,7 +1072,7 @@ async def update_archive_caption(bot, order: dict, status_label: str, admin_name
 
 
 # =========================
-# 9. ADMIN INPUT MESSAGE HANDLER
+# 10. ADMIN INPUT MESSAGE HANDLER
 # =========================
 async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -1060,7 +1084,6 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     action = state["action"]
 
-    # Reply Customer (supports text or photo)
     if action == "reply_customer":
         cust_id = state["customer_id"]
         order_id = state["order_id"]
@@ -1160,7 +1183,7 @@ async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 # =========================
-# 10. POSTER CHANNEL AUTO-SYNC
+# 11. POSTER CHANNEL AUTO-SYNC
 # =========================
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.channel_post or update.edited_channel_post
@@ -1194,7 +1217,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 # =========================
-# 11. CHANNEL JOIN REQUEST HANDLER
+# 12. CHANNEL JOIN REQUEST HANDLER
 # =========================
 async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     req = update.chat_join_request
@@ -1203,7 +1226,6 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = req.from_user
     chat = req.chat
 
-    # Check if user has an accepted VIP order
     paid = orders_col.find_one({"user_id": user.id, "status": "accepted"}, sort=[("_id", -1)])
     if paid:
         vip_info = f"✅ <b>VIP ငွေလွှဲအတည်ပြုပြီး:</b> {html.escape(paid['package_label'])} (Order #{paid['order_id']})"
@@ -1260,13 +1282,13 @@ async def handle_join_request_callback(update: Update, context: ContextTypes.DEF
 
 
 # =========================
-# 12. AIOHTTP WEB & MINI APP API
+# 13. AIOHTTP WEB & MINI APP API
 # =========================
 def create_web_app(ptb_app: Application) -> web.Application:
-    app = web.Application(client_max_size=15 * 1024 * 1024)  # 15MB upload limit
+    app = web.Application(client_max_size=15 * 1024 * 1024)
 
     async def health(request):
-        return web.Response(text="KenBS1 Bot is running!")
+        return web.Response(text="KenBS1 Bot is alive!")
 
     async def serve_posters_html(request):
         return web.FileResponse(BASE_DIR / "miniapp_posters.html")
@@ -1357,7 +1379,6 @@ def create_web_app(ptb_app: Application) -> web.Application:
         note = fields.get("note") or ""
         amount = st["prices"].get(pkg_key, 0)
 
-        # Duplicate detection
         sha, dhash = compute_image_hashes(image_bytes)
         dup_doc, dup_reason = find_duplicate_slip(sha, dhash)
         is_dup = dup_doc is not None
@@ -1389,7 +1410,7 @@ def create_web_app(ptb_app: Application) -> web.Application:
             f"</blockquote>"
         )
 
-        # 1. Save to Archive Channel first (also gets reusable file_id)
+        # 1. Save to Archive Channel first
         file_id = None
         archive_msg_id = None
         if ARCHIVE_CHANNEL_ID:
@@ -1457,7 +1478,7 @@ def create_web_app(ptb_app: Application) -> web.Application:
             except Exception as e:
                 logger.error("Failed sending order to admin %s: %s", aid, e)
 
-        # 4. Confirm to Customer in Bot Chat
+        # 4. Confirm to Customer
         try:
             await ptb_app.bot.send_message(
                 chat_id=user_id,
@@ -1485,7 +1506,13 @@ def create_web_app(ptb_app: Application) -> web.Application:
         await ptb_app.update_queue.put(update)
         return web.Response(text="OK")
 
+    # Health endpoints (GET + HEAD for Keep-Awake & external pingers)
     app.router.add_get("/", health)
+    app.router.add_head("/", health)
+    app.router.add_get("/health", health)
+    app.router.add_head("/health", health)
+
+    # Mini App & API routes
     app.router.add_get("/miniapp/posters", serve_posters_html)
     app.router.add_get("/miniapp/upload", serve_upload_html)
     app.router.add_get("/api/posters", api_posters)
@@ -1497,7 +1524,7 @@ def create_web_app(ptb_app: Application) -> web.Application:
 
 
 # =========================
-# 13. MAIN RUNNER
+# 14. MAIN RUNNER
 # =========================
 async def main():
     if not BOT_TOKEN:
@@ -1526,7 +1553,12 @@ async def main():
     ptb_app.add_handler(ChatJoinRequestHandler(handle_join_request))
 
     # Admin Text / Photo input when inside Admin Panel or Replying
-    ptb_app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & filters.ChatType.PRIVATE & ~filters.COMMAND, handle_admin_input))
+    ptb_app.add_handler(
+        MessageHandler(
+            (filters.TEXT | filters.PHOTO) & filters.ChatType.PRIVATE & ~filters.COMMAND,
+            handle_admin_input,
+        )
+    )
 
     await ptb_app.initialize()
     await ptb_app.bot.set_my_commands([
@@ -1552,6 +1584,8 @@ async def main():
             drop_pending_updates=True,
         )
         logger.info("Webhook set to %s", webhook_url)
+        # Start Auto Keep-Awake background task
+        asyncio.create_task(keep_awake_loop(BASE_URL, KEEP_AWAKE_INTERVAL))
     else:
         await ptb_app.bot.delete_webhook(drop_pending_updates=True)
         await ptb_app.updater.start_polling(
